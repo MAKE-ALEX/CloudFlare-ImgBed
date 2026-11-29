@@ -25,6 +25,9 @@ jobs:
     name: Sync latest commits from upstream repo
     runs-on: ubuntu-latest
     if: ${{ github.event.repository.fork }}
+    # 带 workflows 权限的 token 存放在环境 fork-sync 的机密 FORK_SYNC 里，
+    # 所以这个 job 必须声明同名 environment 才能读到该机密。
+    environment: fork-sync
 
     steps:
       - name: Checkout target repo
@@ -36,7 +39,7 @@ jobs:
       - name: Check breaking update policy
         id: breaking_guard
         env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.FORK_SYNC || secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
           UPSTREAM_REPO: MarSeventh/CloudFlare-ImgBed
           UPSTREAM_BRANCH: main
           ALLOW_BREAKING_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_breaking_update == true }}
@@ -45,23 +48,21 @@ jobs:
       # 为什么不用 aormsby 那个 action：它会本地 merge 后 git push，而 GITHUB_TOKEN 永远拿不到
       # `workflows` 权限，只要上游改了 .github/workflows/** 就会被服务端拒绝：
       #   refusing to allow a GitHub App to create or update workflow ... without `workflows` permission
-      # 这里改成调用 merge-upstream 接口，由 GitHub 服务端合并（等价于网页上的 Sync fork 按钮），
-      # 但该接口同样受这条校验约束：用 GITHUB_TOKEN 会返回 422。因此需要一个带 workflow 权限的 token。
-      # 请在仓库 Settings → Secrets and variables → Actions 里添加 secret SYNC_TOKEN：
-      #   - 细粒度 PAT：Contents: Read and write + Workflows: Read and write
-      #   - 经典 PAT：repo + workflow
+      # 这里改成调用 merge-upstream 接口，由 GitHub 服务端合并（等价于网页上的 Sync fork 按钮）。
+      # 注意该接口同样受这条校验约束，所以 token 必须是环境机密 FORK_SYNC（PAT，
+      #   Contents: Read and write + Workflows: Read and write；经典 PAT 为 repo + workflow）。
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
         env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.FORK_SYNC || secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           echo "Requesting server-side merge of MarSeventh/CloudFlare-ImgBed:main into ${GITHUB_REPOSITORY}:main ..."
           if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main \
                  > "$RUNNER_TEMP/merge-upstream.json" 2> "$RUNNER_TEMP/merge-upstream.err"; then
             cat "$RUNNER_TEMP/merge-upstream.err"
-            echo "::error::merge-upstream API was rejected. HTTP 422/403 usually means the token lacks the workflows permission: add a repository secret SYNC_TOKEN (a PAT with Contents + Workflows: Read and write) and rerun this workflow."
+            echo "::error::merge-upstream API was rejected. HTTP 422/403 usually means the token lacks the workflows permission: the environment secret FORK_SYNC must be a PAT with Contents + Workflows: Read and write."
             exit 1
           fi
           cat "$RUNNER_TEMP/merge-upstream.json"
@@ -71,13 +72,13 @@ jobs:
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
         env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.FORK_SYNC || secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
       - name: Trigger Worker deploy
         if: steps.sync.outcome == 'success'
         env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.FORK_SYNC || secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
 
       - name: Sync failure guidance
@@ -88,10 +89,10 @@ jobs:
             echo
             echo "merge-upstream 接口调用失败，详见 “Sync upstream changes” 步骤日志。常见原因："
             echo
-            echo "- 返回 422 或 403（refusing to allow a GitHub App to create or update workflow ... without 'workflows' permission / Resource not accessible by integration）：当前 token 没有 workflow 权限。请在仓库 Settings → Secrets and variables → Actions 添加 secret \`SYNC_TOKEN\`（PAT：\`Contents: Read and write\` + \`Workflows: Read and write\`）后重跑。"
+            echo "- 返回 422 或 403（refusing to allow a GitHub App to create or update workflow ... without 'workflows' permission / Resource not accessible by integration）：当前 token 没有 workflow 权限。请检查环境 \`fork-sync\` 的机密 \`FORK_SYNC\` 是否为带 \`Contents: Read and write\` + \`Workflows: Read and write\` 的 PAT。"
             echo "- 返回 409：本 Fork 的 \`main\` 与上游分叉且有冲突，需要手动解决后再同步。"
             echo
-            echo "If the API returned 422/403, the token lacks the workflows permission: add a repository secret \`SYNC_TOKEN\` (a PAT with \`Contents\` + \`Workflows: Read and write\`) and rerun. If it returned 409, the fork branch has diverged and needs a manual merge."
+            echo "If the API returned 422/403, the token lacks the workflows permission: the environment secret \`FORK_SYNC\` must be a PAT with \`Contents\` + \`Workflows: Read and write\`. If it returned 409, the fork branch has diverged and needs a manual merge."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "[Error] 上游同步未能完成，请检查 Sync upstream changes 步骤日志。"
           echo "[Error] The upstream sync could not be completed; check the Sync upstream changes step log."
