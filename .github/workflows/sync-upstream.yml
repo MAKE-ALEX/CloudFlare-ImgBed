@@ -36,33 +36,43 @@ jobs:
       - name: Check breaking update policy
         id: breaking_guard
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
           UPSTREAM_REPO: MarSeventh/CloudFlare-ImgBed
           UPSTREAM_BRANCH: main
           ALLOW_BREAKING_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_breaking_update == true }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh check
 
+      # GITHUB_TOKEN 无论授予什么 permissions 都不能推送 .github/workflows/** 的变更
+      # （会被服务端拒绝：refusing to allow a GitHub App to create or update workflow ... without `workflows` permission），
+      # 所以这里不再本地 merge + git push，而是调用 merge-upstream 接口由 GitHub 服务端完成合并，
+      # 等价于网页上的 Sync fork 按钮，可以正常带上 workflow 文件的变更。
+      # 若该接口对 GITHUB_TOKEN 返回 403，请配置仓库 secret SYNC_TOKEN（PAT，Contents: Read and write）后重跑。
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          test_mode: false
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "Requesting server-side merge of MarSeventh/CloudFlare-ImgBed:main into ${GITHUB_REPOSITORY}:main ..."
+          if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main > "$RUNNER_TEMP/merge-upstream.json"; then
+            echo "::error::merge-upstream API was rejected. If GITHUB_TOKEN is not allowed to call it, add a repository secret SYNC_TOKEN (a PAT with Contents: Read and write) and rerun this workflow."
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/merge-upstream.json"
+          echo
+          echo "Upstream sync finished."
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
       - name: Trigger Worker deploy
         if: steps.sync.outcome == 'success'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
 
       - name: Sync failure guidance
@@ -71,14 +81,13 @@ jobs:
           {
             echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
             echo
-            echo "上游同步步骤未能完成。若上游近期修改了 workflow 文件，GitHub 可能会暂停包含 workflow 变更的自动同步；也可能是当前 Fork 的 Actions 权限或同步权限发生了变化。"
+            echo "merge-upstream 接口调用失败，详见 “Sync upstream changes” 步骤日志。常见原因："
             echo
-            echo "The upstream synchronization step could not be completed. If the upstream workflow files changed recently, GitHub may pause automatic synchronization that includes workflow changes. The issue may also be related to Actions or synchronization permissions in this fork."
+            echo "- 返回 403（Resource not accessible by integration）：当前 token 不被允许调用该接口。请添加仓库 secret \`SYNC_TOKEN\`（PAT，\`Contents: Read and write\`）后重跑。"
+            echo "- 返回 409：本 Fork 的 \`main\` 与上游已分叉，需要手动解决冲突后再同步。"
             echo
-            echo "建议先在 GitHub 页面手动执行一次 **Sync fork**，确认 Actions 具有读写权限后，再重新运行本工作流。"
-            echo
-            echo "Please manually use **Sync fork** on GitHub, confirm that Actions has read and write permissions, and then rerun this workflow."
+            echo "If the API returned 403, add a repository secret \`SYNC_TOKEN\` (a PAT with \`Contents: Read and write\`) and rerun. If it returned 409, the fork branch has diverged and needs a manual merge."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "[Error] 上游同步未能完成。若上游近期修改了 workflow 文件，请先在 GitHub 页面手动执行一次 Sync Fork，然后重新运行本工作流。"
-          echo "[Error] The upstream sync could not be completed. If the upstream workflow files changed recently, manually run Sync Fork on GitHub and then rerun this workflow."
+          echo "[Error] 上游同步未能完成，请检查 Sync upstream changes 步骤日志。"
+          echo "[Error] The upstream sync could not be completed; check the Sync upstream changes step log."
           exit 1
