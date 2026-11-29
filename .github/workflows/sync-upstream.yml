@@ -46,9 +46,9 @@ jobs:
 
       # GITHUB_TOKEN 永远拿不到 `workflows` 权限，只要上游改了 .github/workflows/** 就会被拒绝：
       #   refusing to allow a GitHub App to create or update workflow ... without `workflows` permission
-      # 所以这里统一用环境机密 FORK_SYNC（PAT，Contents + Workflows: Read and write）。
+      # 所以统一用环境机密 FORK_SYNC（PAT，Contents + Workflows: Read and write）。
       # 同步优先走 merge-upstream 接口（服务端合并，等价于网页 Sync fork 按钮）；
-      # 该接口对部分 token 会返回 403 Resource not accessible，此时回退到本地 ff-merge + git push。
+      # 细粒度 PAT 调该接口会返回 403 Resource not accessible，此时回退到本地 merge + git push。
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
@@ -75,6 +75,9 @@ jobs:
             echo "== 2/2: fallback, git fetch + merge + push with the PAT =="
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            # actions/checkout 把 GITHUB_TOKEN 写进了 http.extraheader，它会覆盖 URL 里的 PAT，
+            # 不清掉的话 push 仍然以 GitHub App 身份进行、被 workflow 权限拦下。
+            git config --local --unset-all "http.https://github.com/.extraheader" || true
             git remote remove upstream 2>/dev/null || true
             git remote add upstream https://github.com/MarSeventh/CloudFlare-ImgBed.git
             git fetch upstream main --no-tags
@@ -111,9 +114,10 @@ jobs:
             echo "详见 “Sync upstream changes” 步骤日志。常见原因："
             echo
             echo "- \`push=false\` 或 403/422：token 对仓库没有写权限。请检查环境 \`fork-sync\` 的机密 \`FORK_SYNC\`：经典 PAT 需 \`repo\` + \`workflow\`；细粒度 PAT 需选中本仓库，\`Contents: Read and write\` + \`Workflows: Read and write\`。"
+            echo "- push 报 “refusing to allow a GitHub App to create or update workflow”：checkout 写入的 \`http.extraheader\` 没有被清掉，push 仍在用 GITHUB_TOKEN。"
             echo "- 409 / 冲突：本 Fork 的 \`main\` 与上游分叉且冲突，需要手动解决后再同步。"
             echo
-            echo "If the log shows \`push=false\` or 403/422, the token has no write access: check environment secret \`FORK_SYNC\` (classic PAT: \`repo\` + \`workflow\`; fine-grained: this repo + \`Contents\` and \`Workflows: Read and write\`)."
+            echo "If the log shows \`push=false\`, 403/422, or a push rejected “without ‘workflows’ permission”, the token used for the push lacks write access or the checkout extraheader was not cleared."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "[Error] 上游同步未能完成，请检查 Sync upstream changes 步骤日志。"
           echo "[Error] The upstream sync could not be completed; check the Sync upstream changes step log."
